@@ -14,13 +14,22 @@ def _downscale(img: Image.Image, max_dim: int) -> Image.Image:
     w, h = img.size
     scale = min(1.0, max_dim / max(w, h))
     if scale < 1.0:
-        img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
+        # BILINEAR is ~3x faster than LANCZOS with negligible difference for vision models
+        img = img.resize((int(w * scale), int(h * scale)), Image.BILINEAR)
     return img
 
 
 def _to_b64(img: Image.Image) -> str:
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    fmt = getattr(config, "IMAGE_FORMAT", "JPEG").upper()
+    if fmt == "JPEG" and img.mode in ("RGBA", "P"):
+        img = img.convert("RGB")
+    
+    save_kwargs = {"format": fmt}
+    if fmt in ("JPEG", "JPG"):
+        save_kwargs["quality"] = getattr(config, "IMAGE_QUALITY", 85)
+
+    img.save(buf, **save_kwargs)
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 

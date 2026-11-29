@@ -1,0 +1,28 @@
+[project]
+name = "glancexai"
+version = "0.1.0"
+description = "Agentic multimodal screen-overlay assistant with autonomous search and TTS"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PyQt6>=6.6.0",
+    "mss>=9.0.0",
+    "Pillow>=10.0.0",
+    "pynput>=1.7.6",
+    "qasync>=0.27.0",
+    "tavily-python>=0.5.0",
+    "python-dotenv>=1.0.0",
+    "sounddevice>=0.4.6",
+    "openai>=1.30.0",
+    "pydantic>=2.7.0",
+    "pocket-tts>=0.1.0",
+]
+
+[project.optional-dependencies]
+kokoro = [
+    "kokoro-onnx>=0.3.0",
+    "soundfile>=0.12.0",
+]
+
+[tool.uv]
+managed = true

@@ -13,7 +13,7 @@ setup_logging()
 import config
 from hotkey import HotkeyListener
 from capture import capture_full_and_crop
-from api_client import Conversation, stream_reply
+from api_client import Conversation, stream_reply, close_openai_client
 from ui.drag_overlay import DragOverlay
 from ui.spotlight import Spotlight
 from tts_engine import SpeechManager
@@ -92,6 +92,9 @@ class App:
         task = self._active_task
         self._cancel_active_task()
 
+        # Close shared OpenAI client connection pool
+        await close_openai_client()
+
         # Hide any overlays (Qt widgets)
         try:
             self.drag_overlay.hide()
@@ -152,7 +155,7 @@ class App:
     async def _run_summary(self, bbox):
         try:
             logger.info("Running summary capture+stream")
-            full_b64, crop_b64 = capture_full_and_crop(bbox)
+            full_b64, crop_b64 = await asyncio.to_thread(capture_full_and_crop, bbox)
             self.conversation = Conversation(full_b64, crop_b64)
 
             self._streaming = True

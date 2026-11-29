@@ -19,6 +19,7 @@ class Spotlight(QWidget):
     def __init__(self):
         super().__init__()
         self._logged_stream_start = False
+        self._resize_pending = False
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -89,6 +90,7 @@ class Spotlight(QWidget):
 
     def open_at(self, x: int, y: int, screen_geometry=None):
         self._logged_stream_start = False
+        self._resize_pending = False
         self.summary_label.setText("...")
         self.show_status("")
         self.adjustSize()
@@ -109,6 +111,12 @@ class Spotlight(QWidget):
         self.raise_()
         QTimer.singleShot(0, self.input.setFocus)
 
+    def _do_throttled_adjust_size(self):
+        self._resize_pending = False
+        self.adjustSize()
+        scrollbar = self.scroll_area.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
     def append_summary_token(self, token: str):
         # Automatically clear status indicator once streaming of the final response begins
         if self.status_label.isVisible():
@@ -122,12 +130,10 @@ class Spotlight(QWidget):
 
         self.summary_label.setText(self.summary_label.text() + token)
         
-        # Dynamically expand the window height as new text streams in
-        self.adjustSize() 
-        
-        # Auto-scroll to the bottom of the scroll area as text updates
-        scrollbar = self.scroll_area.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        # Throttled window expansion (at ~25Hz) to eliminate layout thrashing during fast streaming
+        if not self._resize_pending:
+            self._resize_pending = True
+            QTimer.singleShot(40, self._do_throttled_adjust_size)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:

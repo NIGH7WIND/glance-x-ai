@@ -1,83 +1,171 @@
-import queue
-import threading
-import re
-import random
-import sounddevice as sd
-from pocket_tts import TTSModel, export_model_state
+import logging
 import os
+import queue
+import re
+import threading
+import time
+from typing import Optional, Protocol, Tuple
+import numpy as np
+import sounddevice as sd
+
+import config
+
+logger = logging.getLogger("overlay_assistant.tts")
+
+
+class BaseTTSBackend(Protocol):
+    sample_rate: int
+
+    def generate_audio(self, text: str) -> np.ndarray:
+        ...
+
+
+class PocketTTSBackend:
+    """TTS backend using Pocket-TTS with cached voice state."""
+
+    def __init__(self, voice_name: str = "alba"):
+        logger.info("Initializing Pocket-TTS backend (voice=%s)...", voice_name)
+        from pocket_tts import TTSModel, export_model_state
+
+        self.tts_model = TTSModel.load_model()
+        self.sample_rate = self.tts_model.sample_rate
+        self.voice_name = voice_name
+
+        state_file = f"{self.voice_name}_voice.safetensors"
+        if os.path.exists(state_file):
+            logger.info("Loading cached voice state from %s", state_file)
+            self.voice_state = self.tts_model.get_state_for_audio_prompt(state_file)
+        else:
+            logger.info("Generating and exporting voice state for %s", voice_name)
+            self.voice_state = self.tts_model.get_state_for_audio_prompt(self.voice_name)
+            export_model_state(self.voice_state, state_file)
+
+    def generate_audio(self, text: str) -> np.ndarray:
+        clean_text = text.strip()
+        if clean_text and clean_text[-1] not in ".!?,:;":
+            clean_text += "."
+
+        audio_tensor = self.tts_model.generate_audio(self.voice_state, clean_text)
+        audio = audio_tensor.numpy()
+
+        # Add 250ms of trailing silence so the period cadence lands naturally without clipping
+        silence_len = int(self.sample_rate * 0.25)
+        return np.pad(audio, (0, silence_len), mode="constant")
+
+
+class KokoroTTSBackend:
+    """TTS backend using ultra-fast Kokoro-82M ONNX runtime (~30-50ms latency, no PyTorch)."""
+
+    def __init__(
+        self,
+        model_path: Optional[str] = None,
+        voices_path: Optional[str] = None,
+        voice: Optional[str] = None,
+    ):
+        model_path = model_path or getattr(config, "KOKORO_MODEL_PATH", "kokoro-v1.0.onnx")
+        voices_path = voices_path or getattr(config, "KOKORO_VOICES_PATH", "voices-v1.0.bin")
+        self.voice = voice or getattr(config, "KOKORO_VOICE", "af_sarah")
+
+        logger.info(
+            "Initializing Kokoro-ONNX backend (model=%s, voice=%s)...",
+            model_path,
+            self.voice,
+        )
+
+        try:
+            from kokoro_onnx import Kokoro
+        except ImportError as e:
+            raise RuntimeError(
+                "kokoro-onnx package is not installed. Install with `uv pip install kokoro-onnx soundfile`."
+            ) from e
+
+        if not os.path.exists(model_path) or not os.path.exists(voices_path):
+            raise FileNotFoundError(
+                f"Kokoro model files not found ({model_path}, {voices_path}). "
+                "Download kokoro-v1.0.onnx and voices-v1.0.bin to enable Kokoro."
+            )
+
+        self.kokoro = Kokoro(model_path, voices_path)
+        self.sample_rate = 24000
+
+        # Warm up phonemizer and ONNX graph so the first user hotkey has 0ms load delay
+        try:
+            self.kokoro.create("warmup", voice=self.voice, speed=1.0, lang="en-us")
+        except Exception:
+            pass
+
+    def generate_audio(self, text: str) -> np.ndarray:
+        clean_text = text.strip()
+        if clean_text and clean_text[-1] not in ".!?,:;":
+            clean_text += "."
+
+        samples, _ = self.kokoro.create(
+            text=clean_text,
+            voice=self.voice,
+            speed=1.0,
+            lang="en-us",
+        )
+        audio = np.asarray(samples, dtype=np.float32)
+
+        # Add 250ms of natural silence padding at the end of each sentence
+        # so the final consonant / period cadence settles naturally without clipping
+        silence_len = int(self.sample_rate * 0.25)
+        return np.pad(audio, (0, silence_len), mode="constant")
+
+
+def create_tts_backend(voice_name: str = "alba") -> BaseTTSBackend:
+    requested_engine = getattr(config, "TTS_ENGINE", "pocket").lower()
+
+    if requested_engine == "kokoro":
+        try:
+            return KokoroTTSBackend()
+        except Exception as e:
+            logger.warning(
+                "Failed to initialize Kokoro TTS backend (%s). Falling back to Pocket-TTS.",
+                e,
+            )
+
+    return PocketTTSBackend(voice_name=voice_name)
 
 
 class SpeechManager:
     """
-    Pipeline: text_buffer -> gen_queue -> [gen_worker] -> audio_queue -> [play_worker]
+    Pipelined Speech Manager:
+    text_buffer -> gen_queue -> [gen_worker] -> audio_queue -> [play_worker]
 
-    process_text_chunk() only does string splitting and queue.put() — never blocks.
-    All model inference happens on gen_worker, off the caller's thread.
+    process_text_chunk() only does string splitting and queue.put() — non-blocking.
+    Model inference runs on gen_worker, audio playback on play_worker.
     """
 
-    # Cap how many sentences can be queued ahead of playback (bounded lookahead).
     MAX_LOOKAHEAD = 2
-    # Fallback cut for a sentence that's gone unusually long with no punctuation yet,
-    # so we don't sit on silence waiting for a period that may never come soon.
     LONG_SENTENCE_WORD_LIMIT = 40
-    # Short filler lines played instantly on turn start to mask generation latency.
-    FILLER_PHRASES = [
-    "Okay, let's see,",
-    "Alright,",
-    "So, let's see,",
-    "Sure, one moment,",
-    "Let's take a look,",
-    "Okay, here goes,",
-    ]
 
-    def __init__(self, voice_name="alba"):
+    def __init__(self, voice_name: str = "alba"):
         self.voice_name = voice_name
         self.text_buffer = ""
         self.is_running = True
-        self._filler_played = False
 
-        # Two independent queues so generation and playback pipeline concurrently.
         self.gen_queue = queue.Queue()
         self.audio_queue = queue.Queue(maxsize=self.MAX_LOOKAHEAD)
 
-        # Monotonically increasing "epoch" — bumped on stop()/interrupt so stale
-        # in-flight generations/playback don't leak past a cancel.
         self._epoch = 0
         self._epoch_lock = threading.Lock()
 
-        print("Loading Pocket-TTS model...")
-        self.tts_model = TTSModel.load_model()
-
-        state_file = f"{self.voice_name}_voice.safetensors"
-        if os.path.exists(state_file):
-            self.voice_state = self.tts_model.get_state_for_audio_prompt(state_file)
-        else:
-            self.voice_state = self.tts_model.get_state_for_audio_prompt(self.voice_name)
-            export_model_state(self.voice_state, state_file)
-
-        self._filler_audio = [
-            self.tts_model.generate_audio(self.voice_state, phrase).numpy()
-            for phrase in self.FILLER_PHRASES
-        ]
+        self.backend = create_tts_backend(voice_name=self.voice_name)
+        self.sample_rate = self.backend.sample_rate
 
         self.gen_thread = threading.Thread(target=self._gen_worker, daemon=True)
         self.gen_thread.start()
 
         self.playback_thread = threading.Thread(target=self._play_worker, daemon=True)
         self.playback_thread.start()
-
-    # ---- called from the caller's thread (e.g. Qt/asyncio event loop) ----
+        logger.info("SpeechManager initialized and worker threads started")
 
     def process_text_chunk(self, chunk: str):
-        """Accumulate streaming tokens; enqueue complete sentences for generation.
-        Non-blocking: only string ops + Queue.put (unbounded gen_queue)."""
+        """Accumulate streaming tokens; enqueue complete sentences for generation."""
         self.text_buffer += chunk
 
-        if not self._filler_played:
-            self._play_filler()
-            self._filler_played = True
-
-        sentences = re.split(r'(?<=[.!?\n,])\s+', self.text_buffer)
+        sentences = re.split(r'(?<=[.!?\n])\s+', self.text_buffer)
         if len(sentences) > 1:
             for sentence in sentences[:-1]:
                 clean = sentence.strip()
@@ -87,21 +175,8 @@ class SpeechManager:
 
         self._maybe_cut_long_sentence()
 
-    def _play_filler(self):
-        """Queue a pre-rendered filler line straight to playback (no gen-thread
-        round trip) to mask generation latency while the real audio is produced."""
-        with self._epoch_lock:
-            epoch = self._epoch
-        audio_data = random.choice(self._filler_audio)
-        try:
-            self.audio_queue.put_nowait((epoch, audio_data))
-        except queue.Full:
-            pass  # queue should be empty at turn start; skip filler rather than block
-
     def _maybe_cut_long_sentence(self):
-        """If the pending sentence has run past LONG_SENTENCE_WORD_LIMIT with no
-        terminal punctuation yet, cut it off (preferring a nearby comma) rather
-        than risk a long silent wait for a period that may not come soon."""
+        """If sentence is unusually long without punctuation, cut at comma or word limit."""
         words = self.text_buffer.split()
         if len(words) < self.LONG_SENTENCE_WORD_LIMIT:
             return
@@ -115,19 +190,16 @@ class SpeechManager:
             self.text_buffer = self.text_buffer[len(head):].lstrip()
 
     def finalize(self):
-        """Flush any remaining buffered text at end of stream."""
+        """Flush remaining buffered text at stream completion."""
         clean = self.text_buffer.strip()
         if clean:
             self._enqueue_for_generation(clean)
         self.text_buffer = ""
-        self._filler_played = False
 
     def _enqueue_for_generation(self, text: str):
         with self._epoch_lock:
             epoch = self._epoch
         self.gen_queue.put((epoch, text))
-
-    # ---- generation worker (off event-loop thread) ----
 
     def _gen_worker(self):
         while self.is_running:
@@ -139,30 +211,37 @@ class SpeechManager:
             with self._epoch_lock:
                 current_epoch = self._epoch
             if epoch != current_epoch:
-                continue  # stale text from before a stop()/interrupt — drop it
+                continue
 
             try:
-                audio_tensor = self.tts_model.generate_audio(self.voice_state, text)
-                audio_data = audio_tensor.numpy()
-            except Exception as e:
-                print(f"TTS generation error: {e}")
+                t0 = time.perf_counter()
+                audio_data = self.backend.generate_audio(text)
+                gen_time_ms = (time.perf_counter() - t0) * 1000
+                audio_dur_s = len(audio_data) / self.sample_rate
+                rtf = audio_dur_s / (gen_time_ms / 1000) if gen_time_ms > 0 else 0
+                logger.info(
+                    "TTS generated %.2fs audio in %.0fms (%.2fx real-time) | '%s%s'",
+                    audio_dur_s,
+                    gen_time_ms,
+                    rtf,
+                    text[:35],
+                    "..." if len(text) > 35 else "",
+                )
+            except Exception:
+                logger.exception("TTS generation error for text: %s", text)
                 continue
 
             with self._epoch_lock:
                 current_epoch = self._epoch
             if epoch != current_epoch:
-                continue  # cancelled while generating — discard result
+                continue
 
-            # Blocks here if audio_queue is full (bounded lookahead) — this is
-            # fine, it's the gen thread, not the caller/event-loop thread.
             while self.is_running:
                 try:
                     self.audio_queue.put((epoch, audio_data), timeout=0.2)
                     break
                 except queue.Full:
                     continue
-
-    # ---- playback worker ----
 
     def _play_worker(self):
         while self.is_running:
@@ -177,30 +256,33 @@ class SpeechManager:
             with self._epoch_lock:
                 current_epoch = self._epoch
             if epoch != current_epoch:
-                continue  # stale audio from a cancelled turn — skip playing it
+                continue
 
-            sd.play(audio_data, samplerate=self.tts_model.sample_rate)
-            sd.wait()
-
-    # ---- control ----
+            try:
+                sd.play(audio_data, samplerate=self.sample_rate)
+                sd.wait()
+            except Exception:
+                # Catch playback interruptions (e.g. sd.stop() called by user cancel)
+                pass
 
     def stop(self):
-        """Interrupt current speech: stop playback immediately and drop
-        everything queued/in-flight from before this point."""
+        """Interrupt speech immediately and clear in-flight queues."""
         with self._epoch_lock:
-            self._epoch += 1  # invalidates all in-flight/queued items
+            self._epoch += 1
 
-        sd.stop()
+        try:
+            sd.stop()
+        except Exception:
+            pass
 
         for q in (self.gen_queue, self.audio_queue):
             with q.mutex:
                 q.queue.clear()
 
         self.text_buffer = ""
-        self._filler_played = False
 
     def shutdown(self):
-        """Fully stop worker threads (call on app exit)."""
+        """Fully stop worker threads."""
         self.is_running = False
         self.stop()
         self.gen_queue.put(None)

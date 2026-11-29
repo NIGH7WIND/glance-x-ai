@@ -9,8 +9,17 @@ EXIT_HOTKEY = "<ctrl>+<alt>+-"
 LLAMA_SERVER_URL = "http://localhost:8080/v1/chat/completions"
 MODEL_NAME = "gemma-4-e4b-it"
 
-FULL_SCREENSHOT_MAX_DIM = 768   # downscale target for context image
+# Image & Capture Optimization
+FULL_SCREENSHOT_MAX_DIM = 640   # downscale target for context image
 CROP_MAX_DIM = 1024             # downscale target for focus crop
+IMAGE_FORMAT = "JPEG"           # JPEG is 5x faster and produces ~85% smaller base64 payloads than PNG
+IMAGE_QUALITY = 85
+
+# TTS Configuration
+TTS_ENGINE = os.getenv("TTS_ENGINE", "kokoro")  # "pocket" or "kokoro"
+KOKORO_MODEL_PATH = os.getenv("KOKORO_MODEL_PATH", "kokoro-v1.0.onnx")
+KOKORO_VOICES_PATH = os.getenv("KOKORO_VOICES_PATH", "voices-v1.0.bin")
+KOKORO_VOICE = os.getenv("KOKORO_VOICE", "af_sarah")
 
 # Web Search Configuration
 WEB_SEARCH_ENABLED = True

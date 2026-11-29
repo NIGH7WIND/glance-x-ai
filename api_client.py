@@ -45,15 +45,17 @@ class Conversation:
     """Holds messages[] for one hotkey session. Discarded on next trigger."""
 
     def __init__(self, full_b64: str, crop_b64: str):
+        fmt = getattr(config, "IMAGE_FORMAT", "jpeg").lower()
+        mime = f"image/{fmt}"
         self.messages = [
             {"role": "system", "content": config.SUMMARY_SYSTEM_PROMPT},
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": "Full screenshot for context:"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{full_b64}"}},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{full_b64}"}},
                     {"type": "text", "text": "Highlighted region (focus on this):"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{crop_b64}"}},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{crop_b64}"}},
                 ],
             },
         ]
@@ -73,21 +75,40 @@ class Conversation:
         })
 
 
+_client: Optional[AsyncOpenAI] = None
+
+
+def get_openai_client() -> AsyncOpenAI:
+    global _client
+    if _client is None:
+        base_url = config.LLAMA_SERVER_URL
+        if base_url.endswith("/chat/completions"):
+            base_url = base_url[:-len("/chat/completions")]
+        _client = AsyncOpenAI(base_url=base_url, api_key="llama.cpp")
+    return _client
+
+
+async def close_openai_client():
+    global _client
+    if _client is not None:
+        try:
+            await _client.close()
+        except Exception:
+            logger.exception("Error closing AsyncOpenAI client")
+        finally:
+            _client = None
+
+
 async def _stream_request(
     messages: List[dict],
     tools: Optional[List[dict]] = None,
     on_token=None
 ) -> Tuple[str, List[dict], Optional[str]]:
     """
-    Sends a streaming POST request to llama.cpp server via AsyncOpenAI client SDK,
+    Sends a streaming POST request to llama.cpp server via shared AsyncOpenAI client SDK,
     accumulates text content or tool call deltas, and returns the aggregated response.
     """
-    # Normalize base_url for AsyncOpenAI client
-    base_url = config.LLAMA_SERVER_URL
-    if base_url.endswith("/chat/completions"):
-        base_url = base_url[:-len("/chat/completions")]
-
-    client = AsyncOpenAI(base_url=base_url, api_key="llama.cpp")
+    client = get_openai_client()
 
     kwargs: dict[str, Any] = {
         "model": config.MODEL_NAME,
@@ -143,8 +164,6 @@ async def _stream_request(
     except Exception:
         logger.exception("_stream_request: Failed during OpenAI streaming completion")
         raise
-    finally:
-        await client.close()
 
     assembled_tool_calls = [v for k, v in sorted(tool_calls_acc.items())]
     return full_text, assembled_tool_calls, finish_reason
@@ -153,7 +172,7 @@ async def _stream_request(
 async def stream_reply_with_tools(conversation: Conversation, on_token, status_callback=None) -> str:
     """
     Handles streaming responses with an agentic tool-calling loop.
-    Supports multi-turn tool calling compatible with local GGUF model templates.
+    Streams tokens in real time directly to UI and TTS as they arrive from the model.
     """
     iterations = 0
 
@@ -171,7 +190,7 @@ async def stream_reply_with_tools(conversation: Conversation, on_token, status_c
         if not tool_calls and finish_reason != "tool_calls":
             conversation.add_assistant_text(full_text)
             if status_callback:
-                status_callback("")  # Clear status line
+                status_callback("")  # Clear status badge
             logger.info("stream_reply_with_tools: final answer received after %s iteration(s)", iterations)
             return full_text
 
@@ -190,9 +209,13 @@ async def stream_reply_with_tools(conversation: Conversation, on_token, status_c
             call_id = tc["id"]
 
             if fn_name == "web_search":
+                query = ""
                 try:
                     args = json.loads(raw_args)
-                    query = args.get("query", "")
+                    if isinstance(args, dict):
+                        query = args.get("query", "")
+                    elif isinstance(args, str):
+                        query = args
                 except json.JSONDecodeError:
                     query = raw_args.strip()
 
@@ -217,11 +240,13 @@ async def stream_reply_with_tools(conversation: Conversation, on_token, status_c
                     f"Error: Unrecognized tool '{fn_name}'.",
                 )
 
-        if status_callback:
-            status_callback("")
+        # Keep status badge visible while processing next iteration or transitioning
 
-    # Iteration cap reached — force final answer without tools
+    # Iteration cap reached — force final answer without tools, streaming live
     logger.warning("stream_reply_with_tools: reached MAX_TOOL_ITERATIONS=%s, forcing final answer", config.MAX_TOOL_ITERATIONS)
+    if status_callback:
+        status_callback("")
+
     final_text, _, _ = await _stream_request(
         conversation.messages,
         tools=None,
