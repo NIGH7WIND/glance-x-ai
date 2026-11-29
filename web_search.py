@@ -33,6 +33,8 @@ async def search(query: str) -> str:
             query=query,
             max_results=config.WEB_SEARCH_MAX_RESULTS,
             search_depth="basic",
+            include_answer="basic",
+            
         )
         
         results = response.get("results", [])
