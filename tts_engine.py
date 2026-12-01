@@ -138,7 +138,7 @@ class SpeechManager:
     """
 
     MAX_LOOKAHEAD = 2
-    LONG_SENTENCE_WORD_LIMIT = 40
+    LONG_SENTENCE_WORD_LIMIT = 30
 
     def __init__(self, voice_name: str = "alba"):
         self.voice_name = voice_name

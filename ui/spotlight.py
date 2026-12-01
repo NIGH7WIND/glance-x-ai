@@ -60,7 +60,7 @@ class Spotlight(QWidget):
         self.status_label.hide()
 
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Ask a follow-up...")
+        self.input.setPlaceholderText("Ask about the selection...")
         self.input.setStyleSheet(
             "color: white; font-size: 14px; background: rgba(20,20,20,230); "
             "border: 1px solid #555; border-radius: 6px; padding: 8px;"
@@ -91,8 +91,9 @@ class Spotlight(QWidget):
     def open_at(self, x: int, y: int, screen_geometry=None):
         self._logged_stream_start = False
         self._resize_pending = False
-        self.summary_label.setText("...")
-        self.show_status("")
+        self.summary_label.setText("")
+        self.scroll_area.hide()
+        self.show_status("Ready — type your question")
         self.adjustSize()
         logger.info("Spotlight open_at x=%s y=%s", x, y)
 
@@ -119,18 +120,20 @@ class Spotlight(QWidget):
 
     def append_summary_token(self, token: str):
         # Automatically clear status indicator once streaming of the final response begins
+        if not self.scroll_area.isVisible():
+            self.scroll_area.show()
         if self.status_label.isVisible():
             self.show_status("")
 
         if self.summary_label.text() == "...":
             self.summary_label.setText("")
-            if not self._logged_stream_start:
-                logger.info("Spotlight streaming started")
-                self._logged_stream_start = True
+        if not self._logged_stream_start:
+            logger.info("Spotlight streaming started")
+            self._logged_stream_start = True
 
         self.summary_label.setText(self.summary_label.text() + token)
         
-        # Throttled window expansion (at ~25Hz) to eliminate layout thrashing during fast streaming
+        # Throttled window expansion (at ~40Hz) to eliminate layout thrashing during fast streaming
         if not self._resize_pending:
             self._resize_pending = True
             QTimer.singleShot(40, self._do_throttled_adjust_size)
@@ -143,6 +146,8 @@ class Spotlight(QWidget):
 
     def show_error(self, message: str):
         self.show_status("")
+        if not self.scroll_area.isVisible():
+            self.scroll_area.show()
         if self.summary_label.text() == "...":
             self.summary_label.setText("")
         self.summary_label.setText(

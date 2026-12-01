@@ -13,7 +13,7 @@ setup_logging()
 import config
 from hotkey import HotkeyListener
 from capture import capture_full_and_crop
-from api_client import Conversation, stream_reply, close_openai_client
+from api_client import Conversation, stream_reply, warm_conversation, close_openai_client
 from ui.drag_overlay import DragOverlay
 from ui.spotlight import Spotlight
 from tts_engine import SpeechManager
@@ -40,6 +40,15 @@ class App:
         self.drag_overlay = DragOverlay()
         self.spotlight = Spotlight()
         self.conversation: Conversation | None = None
+        self._has_answered_first_query = False
+        self._pending_query: str | None = None
+        self._streaming = False
+
+        self._capture_task: asyncio.Task | None = None
+        self._warm_task: asyncio.Task | None = None
+        self._active_task: asyncio.Task | None = None
+        self._shutting_down = False
+        
         self._pending_query: str | None = None
         self._streaming = False
 
@@ -67,12 +76,18 @@ class App:
         self.tts.process_text_chunk(token)
 
     def _cancel_active_task(self):
-        if self._active_task is not None and not self._active_task.done():
-            logger.info("Cancelling active task")
-            self._active_task.cancel()
-        self._active_task = None
+        for task_attr, label in (
+            ("_warm_task", "warm-up"),
+            ("_capture_task", "capture"),
+            ("_active_task", "active"),
+        ):
+            task = getattr(self, task_attr)
+            if task is not None and not task.done():
+                logger.info("Cancelling %s task", label)
+                task.cancel()
+            setattr(self, task_attr, None)
+
         self._streaming = False
-        # Stop speech playback immediately when tasks are dismissed or cancelled
         self.tts.stop()
 
     def shutdown(self):
@@ -149,8 +164,34 @@ class App:
 
         screen_geo = screen.availableGeometry()
         self.spotlight.open_at(rect.left(), rect.bottom() + 8, screen_geo)
-        self.conversation = None  # fresh session
-        self._active_task = self.loop.create_task(self._run_summary(bbox))
+        self.conversation = None
+        self._has_answered_first_query = False
+        self._pending_query = None
+        self._capture_task = self.loop.create_task(self._prepare_and_warm(bbox))
+
+    async def _prepare_and_warm(self, bbox):
+        try:
+            self.spotlight.show_status("Capturing selection...")
+            full_b64, crop_b64 = await asyncio.to_thread(capture_full_and_crop, bbox)
+            self.conversation = Conversation(full_b64, crop_b64)
+            self.spotlight.show_status("Ready — ask your question")
+
+            self._warm_task = self.loop.create_task(self._run_warm(self.conversation))
+            await self._warm_task
+        except asyncio.CancelledError:
+            logger.info("Capture/warm task cancelled")
+            raise
+        except Exception as e:
+            logger.exception("Capture failed")
+            self.spotlight.show_error(str(e))
+
+    async def _run_warm(self, conv: Conversation):
+        try:
+            await warm_conversation(conv)
+        except asyncio.CancelledError:
+            logger.info("Warm-up cancelled")
+        except Exception:
+            logger.warning("Warm-up failed; continuing without pre-warm", exc_info=True)
 
     async def _run_summary(self, bbox):
         try:
@@ -185,19 +226,71 @@ class App:
             self.spotlight.show_error(str(e))
 
     def _on_query_submitted(self, text: str):
-        if self.conversation is None:
-            logger.warning("Query submitted but no active conversation")
+        has_pending_capture = (
+            self._capture_task is not None and not self._capture_task.done()
+        )
+        if self.conversation is None and not has_pending_capture:
+            logger.warning("Query submitted with no active conversation")
             return
+
         if self._streaming:
             logger.info("Streaming active: queueing follow-up (len=%s)", len(text))
             self._pending_query = text
             return
-        logger.info("Query submitted: starting follow-up (len=%s)", len(text))
-        self.loop.create_task(self._run_followup(text))
+
+        if not self._has_answered_first_query:
+            logger.info("First query submitted (len=%s)", len(text))
+            self._active_task = self.loop.create_task(self._run_first_query(text))
+        else:
+            logger.info("Follow-up submitted (len=%s)", len(text))
+            self._active_task = self.loop.create_task(self._run_followup(text))
+
+    async def _run_first_query(self, text: str):
+        try:
+            if self._capture_task is not None and not self._capture_task.done():
+                self.spotlight.show_status("Capturing selection...")
+                await self._capture_task
+
+            if self.conversation is None:
+                return
+
+            if self._warm_task is not None and not self._warm_task.done():
+                self.spotlight.show_status("Warming context...")
+                try:
+                    await self._warm_task
+                except Exception:
+                    pass
+
+            self._has_answered_first_query = True
+            self.conversation.add_user_text(text)
+            self._streaming = True
+            await stream_reply(
+                self.conversation,
+                self._handle_stream_token,
+                status_callback=self.spotlight.show_status,
+            )
+            self.tts.finalize()
+            self._streaming = False
+
+            if self._pending_query:
+                q = self._pending_query
+                self._pending_query = None
+                await self._run_followup(q)
+        except asyncio.CancelledError:
+            logger.info("First query task cancelled")
+            self._streaming = False
+            self.tts.stop()
+            raise
+        except Exception as e:
+            self._streaming = False
+            self.tts.stop()
+            logger.exception("First query failed")
+            self.spotlight.show_error(str(e))
 
     async def _run_followup(self, text: str):
         try:
             self.conversation.add_user_text(text)
+            self.spotlight.scroll_area.show()
             self.spotlight.summary_label.setText(
                 self.spotlight.summary_label.text() + "\n\n"
             )

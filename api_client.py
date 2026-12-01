@@ -102,7 +102,8 @@ async def close_openai_client():
 async def _stream_request(
     messages: List[dict],
     tools: Optional[List[dict]] = None,
-    on_token=None
+    on_token=None,
+    max_tokens: Optional[int] = None,
 ) -> Tuple[str, List[dict], Optional[str]]:
     """
     Sends a streaming POST request to llama.cpp server via shared AsyncOpenAI client SDK,
@@ -117,6 +118,8 @@ async def _stream_request(
     }
     if tools:
         kwargs["tools"] = tools
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
 
     full_text = ""
     tool_calls_acc: dict[int, dict] = {}
@@ -254,6 +257,20 @@ async def stream_reply_with_tools(conversation: Conversation, on_token, status_c
     )
     conversation.add_assistant_text(final_text)
     return final_text
+
+async def warm_conversation(conversation: Conversation) -> None:
+    """
+    Warms llama.cpp image/prompt processing for the captured screenshots
+    without emitting tokens to UI/TTS or mutating conversation turns.
+    """
+    logger.info("warm_conversation: starting llama.cpp warm-up (max_tokens=1)")
+    await _stream_request(
+        conversation.messages,
+        tools=None,
+        on_token=None,
+        max_tokens=1,
+    )
+    logger.info("warm_conversation: warm-up complete")
 
 
 async def stream_reply(conversation: Conversation, on_token, status_callback=None) -> str:
