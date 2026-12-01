@@ -2,6 +2,7 @@
 
 **A screen-anywhere AI overlay assistant.** Press a global hotkey, drag a box around anything on your screen, and GlanceXAi analyzes it in context, streams a focused answer right where you're working, and speaks it aloud.
 
+https://github.com/user-attachments/assets/cc4d1b6e-24f9-4f91-affe-0a107e2188f8
 ---
 
 ## Features
